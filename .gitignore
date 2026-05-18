@@ -1,0 +1,30 @@
+# Keil / MDK build output
+MDK-ARM/Objects/
+MDK-ARM/Listings/
+MDK-ARM/project/
+MDK-ARM/*.uvguix.*
+MDK-ARM/*.uvoptx
+MDK-ARM/*.bak
+MDK-ARM/*.dep
+MDK-ARM/*.crf
+MDK-ARM/*.d
+MDK-ARM/*.o
+MDK-ARM/*.axf
+MDK-ARM/*.hex
+MDK-ARM/*.map
+MDK-ARM/*.lst
+
+# STM32CubeIDE / Eclipse metadata
+.metadata/
+.settings/
+Debug/
+Release/
+*.launch
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+*.tmp
+Thumbs.db
+Desktop.ini
