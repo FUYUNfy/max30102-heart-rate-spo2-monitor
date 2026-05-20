@@ -263,9 +263,11 @@ void oled_show_values(uint8_t bpm, uint8_t spo2, uint8_t finger_on)
   oled_update();
 }
 
-void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, const int32_t *wave, uint8_t len)
+void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, uint8_t quality,
+                           uint8_t alarm_on, const int32_t *wave, uint8_t len)
 {
   char line[22];
+  const char *quality_text = "NONE";
   int32_t min_v = 0;
   int32_t max_v = 0;
   int32_t range;
@@ -290,7 +292,16 @@ void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, const i
   oled_write_string(line);
 
   oled_set_cursor(0, 1);
-  oled_write_string(finger_on ? "FINGER ON" : "FINGER OFF");
+  if (quality >= 2)
+  {
+    quality_text = "GOOD";
+  }
+  else if (quality == 1)
+  {
+    quality_text = "WEAK";
+  }
+  snprintf(line, sizeof(line), "Q:%s %s", quality_text, alarm_on ? "ALM" : "OK");
+  oled_write_string(line);
 
   for (uint8_t x = 0; x < OLED_WIDTH; x++)
   {

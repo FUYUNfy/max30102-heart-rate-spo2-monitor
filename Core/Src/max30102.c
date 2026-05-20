@@ -35,6 +35,19 @@ void max30102_init(void)
   max30102_write(REG_LED2_PA, 0x24);
 }
 
+HAL_StatusTypeDef max30102_set_led_current(uint8_t current)
+{
+  HAL_StatusTypeDef status;
+
+  status = max30102_write(REG_LED1_PA, current);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+
+  return max30102_write(REG_LED2_PA, current);
+}
+
 HAL_StatusTypeDef max30102_read_fifo(uint32_t *red, uint32_t *ir)
 {
   uint8_t data[6];

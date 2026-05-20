@@ -59,6 +59,8 @@ void Error_Handler(void);
 /* Private defines -----------------------------------------------------------*/
 
 /* USER CODE BEGIN Private defines */
+#define ALARM_LED_Pin GPIO_PIN_8
+#define ALARM_LED_GPIO_Port GPIOA
 
 /* USER CODE END Private defines */
 

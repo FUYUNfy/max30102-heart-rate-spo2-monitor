@@ -35,6 +35,23 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define MAX30102_LED_DEFAULT     0x24U
+#define MAX30102_LED_MIN         0x12U
+#define MAX30102_LED_MAX         0x40U
+#define FINGER_IR_ON_THRESHOLD   8000U
+#define FINGER_IR_OFF_THRESHOLD  5000U
+#define FINGER_ON_CONFIRM        3U
+#define FINGER_OFF_CONFIRM       8U
+#define GOOD_AC_RANGE            120
+#define WEAK_AC_RANGE            50
+#define SPO2_ALARM_LOW           94U
+#define BPM_ALARM_LOW            50U
+#define BPM_ALARM_HIGH           120U
+#define ALARM_LED_ACTIVE_LOW     0U
+#define MOTION_HOLD_MS           1200U
+#define MOTION_STARTUP_GRACE_MS  2500U
+#define MOTION_AC_JUMP_MIN       1200
+#define MOTION_IR_JUMP           8000U
 
 /* USER CODE END PD */
 
@@ -79,6 +96,17 @@ int32_t ir_ac_value = 0;
 int32_t ppg_wave[128] = {0};
 uint8_t ppg_wave_len = 0;
 uint8_t ppg_sample_div = 0;
+int32_t ppg_ac_range = 0;
+uint8_t signal_quality = 0;
+uint8_t alarm_on = 0;
+uint8_t led_current = MAX30102_LED_DEFAULT;
+uint32_t last_control_ms = 0;
+uint32_t restart_count = 0;
+uint32_t fifo_lost_count = 0;
+uint32_t motion_until_ms = 0;
+uint32_t prev_ir_sample = 0;
+uint8_t finger_on_count = 0;
+uint8_t finger_off_count = 0;
 
 /* USER CODE END PV */
 
@@ -111,10 +139,107 @@ static void uart_printf(const char *fmt, ...)
   uart_send(buffer);
 }
 
+static uint8_t motion_is_active(void)
+{
+  return (uint8_t)(HAL_GetTick() < motion_until_ms);
+}
+
+static uint8_t motion_can_detect(uint32_t now)
+{
+  if (last_finger_ms == 0)
+  {
+    return 0;
+  }
+  if (now - last_finger_ms < MOTION_STARTUP_GRACE_MS)
+  {
+    return 0;
+  }
+  return (uint8_t)(ppg_ac_range > 0);
+}
+
+static void measurement_window_reset(uint32_t ir_sample)
+{
+  bpm = 0;
+  spo2 = 0;
+  ir_dc = (int32_t)ir_sample;
+  prev_ac = 0;
+  ac_max = -1000000;
+  ac_min = 1000000;
+  beat_threshold = 100;
+  last_beat_ms = 0;
+  sample_count = 0;
+  spo2_count = 0;
+  spo2_warmup_windows = 0;
+  red_sum = 0;
+  ir_sum = 0;
+  red_max = 0;
+  ir_max = 0;
+  red_min = 0xFFFFFFFF;
+  ir_min = 0xFFFFFFFF;
+  ir_ac_value = 0;
+  ppg_ac_range = 0;
+  signal_quality = 1;
+  motion_until_ms = 0;
+  prev_ir_sample = ir_sample;
+  ppg_wave_len = 0;
+  ppg_sample_div = 0;
+  memset(ppg_wave, 0, sizeof(ppg_wave));
+}
+
+static uint8_t finger_detect_process(uint32_t ir_sample)
+{
+  uint32_t now = HAL_GetTick();
+  uint8_t raw_on;
+
+  if (finger_on)
+  {
+    raw_on = (uint8_t)(ir_sample > FINGER_IR_OFF_THRESHOLD);
+  }
+  else
+  {
+    raw_on = (uint8_t)(ir_sample > FINGER_IR_ON_THRESHOLD);
+  }
+
+  if (raw_on)
+  {
+    if (finger_on_count < FINGER_ON_CONFIRM)
+    {
+      finger_on_count++;
+    }
+    finger_off_count = 0;
+  }
+  else
+  {
+    if (finger_off_count < FINGER_OFF_CONFIRM)
+    {
+      finger_off_count++;
+    }
+    finger_on_count = 0;
+  }
+
+  if (!finger_on && (finger_on_count >= FINGER_ON_CONFIRM))
+  {
+    finger_on = 1;
+    last_finger_ms = now;
+    measurement_window_reset(ir_sample);
+    return 1;
+  }
+  else if (finger_on && (finger_off_count >= FINGER_OFF_CONFIRM))
+  {
+    finger_on = 0;
+    return 1;
+  }
+
+  return 0;
+}
+
 static void heart_rate_process(uint32_t ir_sample)
 {
   uint32_t now = HAL_GetTick();
   int32_t ac;
+  int32_t ac_jump;
+  int32_t motion_limit;
+  uint32_t ir_jump = 0;
 
   if (ir_dc == 0)
   {
@@ -125,7 +250,10 @@ static void heart_rate_process(uint32_t ir_sample)
   ac = (int32_t)ir_sample - ir_dc;
   ir_ac_value = ac;
 
-  finger_on = (ir_sample > 10000);
+  if (finger_detect_process(ir_sample))
+  {
+    return;
+  }
   if (!finger_on)
   {
     bpm = 0;
@@ -136,6 +264,9 @@ static void heart_rate_process(uint32_t ir_sample)
     ac_min = 1000000;
     prev_ac = ac;
     ir_ac_value = 0;
+    ppg_ac_range = 0;
+    prev_ir_sample = 0;
+    motion_until_ms = 0;
     return;
   }
 
@@ -144,6 +275,43 @@ static void heart_rate_process(uint32_t ir_sample)
     last_finger_ms = now;
     last_beat_ms = 0;
     bpm = 0;
+    prev_ac = ac;
+    prev_ir_sample = ir_sample;
+    return;
+  }
+
+  if (motion_can_detect(now))
+  {
+    ac_jump = ac - prev_ac;
+    if (ac_jump < 0)
+    {
+      ac_jump = -ac_jump;
+    }
+
+    if (prev_ir_sample != 0)
+    {
+      ir_jump = (ir_sample > prev_ir_sample) ? (ir_sample - prev_ir_sample) : (prev_ir_sample - ir_sample);
+    }
+
+    motion_limit = ppg_ac_range * 4;
+    if (motion_limit < MOTION_AC_JUMP_MIN)
+    {
+      motion_limit = MOTION_AC_JUMP_MIN;
+    }
+
+    if ((ac_jump > motion_limit) || (ir_jump > MOTION_IR_JUMP))
+    {
+      motion_until_ms = now + MOTION_HOLD_MS;
+      last_beat_ms = 0;
+      sample_count = 0;
+      ac_max = -1000000;
+      ac_min = 1000000;
+    }
+  }
+  prev_ir_sample = ir_sample;
+
+  if (motion_is_active())
+  {
     prev_ac = ac;
     return;
   }
@@ -160,7 +328,8 @@ static void heart_rate_process(uint32_t ir_sample)
   sample_count++;
   if (sample_count >= 100)
   {
-    beat_threshold = (ac_max - ac_min) / 6;
+    ppg_ac_range = ac_max - ac_min;
+    beat_threshold = ppg_ac_range / 6;
     if (beat_threshold < 30)
     {
       beat_threshold = 30;
@@ -199,11 +368,17 @@ static void heart_rate_process(uint32_t ir_sample)
 
 static void spo2_process(uint32_t red_sample, uint32_t ir_sample)
 {
-  if (!finger_on)
+  if (!finger_on || motion_is_active())
   {
-    spo2 = 0;
+    if (!finger_on)
+    {
+      spo2 = 0;
+    }
     spo2_count = 0;
-    spo2_warmup_windows = 0;
+    if (!finger_on)
+    {
+      spo2_warmup_windows = 0;
+    }
     red_sum = 0;
     ir_sum = 0;
     red_max = 0;
@@ -306,6 +481,10 @@ static void waveform_process(void)
     memset(ppg_wave, 0, sizeof(ppg_wave));
     return;
   }
+  if (motion_is_active())
+  {
+    return;
+  }
 
   if (ppg_wave_len < 128)
   {
@@ -315,6 +494,124 @@ static void waveform_process(void)
   {
     memmove(&ppg_wave[0], &ppg_wave[1], sizeof(ppg_wave) - sizeof(ppg_wave[0]));
     ppg_wave[127] = ir_ac_value;
+  }
+}
+
+static void signal_quality_process(void)
+{
+  if (!finger_on)
+  {
+    signal_quality = 0;
+    return;
+  }
+  if (motion_is_active())
+  {
+    signal_quality = 1;
+    return;
+  }
+
+  if ((ppg_ac_range >= GOOD_AC_RANGE) && (bpm > 0) && (spo2 > 0))
+  {
+    signal_quality = 2;
+  }
+  else if (ppg_ac_range >= WEAK_AC_RANGE)
+  {
+    signal_quality = 1;
+  }
+  else
+  {
+    signal_quality = 1;
+  }
+}
+
+static void adaptive_led_process(void)
+{
+  uint32_t now = HAL_GetTick();
+
+  if (now - last_control_ms < 1000)
+  {
+    return;
+  }
+  last_control_ms = now;
+
+  if (!finger_on)
+  {
+    if (led_current != MAX30102_LED_DEFAULT)
+    {
+      led_current = MAX30102_LED_DEFAULT;
+      max30102_set_led_current(led_current);
+    }
+    return;
+  }
+  if (motion_is_active())
+  {
+    return;
+  }
+
+  if ((ir > 240000U) && (led_current > MAX30102_LED_MIN))
+  {
+    led_current -= 2;
+    max30102_set_led_current(led_current);
+  }
+  else if ((ir < 50000U) && (led_current < MAX30102_LED_MAX))
+  {
+    led_current += 2;
+    max30102_set_led_current(led_current);
+  }
+}
+
+static void alarm_led_set(uint8_t on)
+{
+#if ALARM_LED_ACTIVE_LOW
+  HAL_GPIO_WritePin(ALARM_LED_GPIO_Port, ALARM_LED_Pin, on ? GPIO_PIN_RESET : GPIO_PIN_SET);
+#else
+  HAL_GPIO_WritePin(ALARM_LED_GPIO_Port, ALARM_LED_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+#endif
+}
+
+static void alarm_led_self_test(void)
+{
+  for (uint8_t i = 0; i < 3; i++)
+  {
+    alarm_led_set(1);
+    HAL_Delay(120);
+    alarm_led_set(0);
+    HAL_Delay(120);
+  }
+}
+
+static void alarm_process(void)
+{
+  static uint32_t last_blink_ms = 0;
+  static uint8_t blink_state = 0;
+  uint32_t now = HAL_GetTick();
+
+  alarm_on = 0;
+  if (motion_is_active())
+  {
+    alarm_on = 1;
+  }
+  else if (finger_on)
+  {
+    if (((spo2 > 0) && (spo2 < SPO2_ALARM_LOW)) ||
+        ((bpm > 0) && ((bpm < BPM_ALARM_LOW) || (bpm > BPM_ALARM_HIGH))))
+    {
+      alarm_on = 1;
+    }
+  }
+
+  if (!alarm_on)
+  {
+    blink_state = 0;
+    alarm_led_set(0);
+    return;
+  }
+
+  if (now - last_blink_ms >= 250)
+  {
+    last_blink_ms = now;
+    blink_state = !blink_state;
+    alarm_led_set(blink_state);
   }
 }
 
@@ -340,15 +637,24 @@ static void signal_reset(void)
   red_min = 0xFFFFFFFF;
   ir_min = 0xFFFFFFFF;
   ir_ac_value = 0;
+  ppg_ac_range = 0;
+  signal_quality = 0;
+  alarm_on = 0;
+  motion_until_ms = 0;
+  prev_ir_sample = 0;
+  finger_on_count = 0;
+  finger_off_count = 0;
   ppg_wave_len = 0;
   ppg_sample_div = 0;
   memset(ppg_wave, 0, sizeof(ppg_wave));
+  alarm_led_set(0);
 }
 
 static uint8_t max30102_samples_available(void)
 {
   uint8_t wr = 0;
   uint8_t rd = 0;
+  uint8_t ovf = 0;
 
   if (max30102_read(REG_FIFO_WR_PTR, &wr) != HAL_OK)
   {
@@ -357,6 +663,11 @@ static uint8_t max30102_samples_available(void)
   if (max30102_read(REG_FIFO_RD_PTR, &rd) != HAL_OK)
   {
     return 0;
+  }
+  if ((max30102_read(REG_OVF_COUNTER, &ovf) == HAL_OK) && ((ovf & 0x1F) != 0))
+  {
+    fifo_lost_count += (ovf & 0x1F);
+    max30102_write(REG_OVF_COUNTER, 0x00);
   }
 
   wr &= 0x1F;
@@ -417,6 +728,8 @@ int main(void)
   max30102_read(REG_PART_ID, &id);
   uart_printf("MAX30102 ID=0x%02X\r\n", id);
   max30102_init();
+  max30102_set_led_current(led_current);
+  alarm_led_self_test();
   last_sample_ms = HAL_GetTick();
   /* USER CODE END 2 */
 
@@ -435,10 +748,15 @@ int main(void)
         last_sample_ms = HAL_GetTick();
         heart_rate_process(ir);
         spo2_process(red, ir);
+        signal_quality_process();
+        adaptive_led_process();
         waveform_process();
+        alarm_process();
         if (HAL_GetTick() - last_print_ms >= 500)
         {
-          uart_printf("red=%lu ir=%lu bpm=%u spo2=%u finger=%u\r\n", red, ir, bpm, spo2, finger_on);
+          uart_printf("red=%lu ir=%lu bpm=%u spo2=%u finger=%u q=%u motion=%u alarm=%u led=0x%02X lost=%lu\r\n",
+                      red, ir, bpm, spo2, finger_on, signal_quality, motion_is_active(), alarm_on,
+                      led_current, fifo_lost_count);
           last_print_ms = HAL_GetTick();
         }
       }
@@ -447,13 +765,16 @@ int main(void)
     {
       signal_reset();
       max30102_init();
+      max30102_set_led_current(led_current);
+      restart_count++;
       last_sample_ms = HAL_GetTick();
-      uart_send("MAX30102 restart\r\n");
+      uart_printf("MAX30102 restart %lu\r\n", restart_count);
     }
+    alarm_process();
 
     if (HAL_GetTick() - last_oled_ms >= 200)
     {
-      oled_show_values_wave(bpm, spo2, finger_on, ppg_wave, ppg_wave_len);
+      oled_show_values_wave(bpm, spo2, finger_on, signal_quality, alarm_on, ppg_wave, ppg_wave_len);
       last_oled_ms = HAL_GetTick();
     }
   }
@@ -613,6 +934,17 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(ALARM_LED_GPIO_Port, ALARM_LED_Pin,
+                    ALARM_LED_ACTIVE_LOW ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : ALARM_LED_Pin */
+  GPIO_InitStruct.Pin = ALARM_LED_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(ALARM_LED_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : PC11 */
   GPIO_InitStruct.Pin = GPIO_PIN_11;

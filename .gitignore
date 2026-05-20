@@ -13,6 +13,7 @@ MDK-ARM/*.axf
 MDK-ARM/*.hex
 MDK-ARM/*.map
 MDK-ARM/*.lst
+MDK-ARM/*.scvd
 
 # STM32CubeIDE / Eclipse metadata
 .metadata/
