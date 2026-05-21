@@ -4,10 +4,12 @@
 
 extern I2C_HandleTypeDef hi2c2;
 
+/* OLED 显存缓冲区：SSD1306 是按页组织的，1 字节对应竖向 8 个像素。 */
 static uint8_t oled_buffer[OLED_WIDTH * OLED_HEIGHT / 8];
 static uint8_t cursor_x;
 static uint8_t cursor_y;
 
+/* 5x7 数字字模。 */
 static const uint8_t digit_font[10][5] = {
   {0x3E, 0x51, 0x49, 0x45, 0x3E},
   {0x00, 0x42, 0x7F, 0x40, 0x00},
@@ -21,6 +23,7 @@ static const uint8_t digit_font[10][5] = {
   {0x06, 0x49, 0x49, 0x29, 0x1E}
 };
 
+/* 5x7 英文字母字模。 */
 static const uint8_t letter_font[26][5] = {
   {0x7E, 0x11, 0x11, 0x11, 0x7E},
   {0x7F, 0x49, 0x49, 0x49, 0x36},
@@ -52,12 +55,14 @@ static const uint8_t letter_font[26][5] = {
 
 static HAL_StatusTypeDef oled_write_command(uint8_t cmd)
 {
+  /* 控制字节 0x00 表示后面跟的是命令。 */
   uint8_t data[2] = {0x00, cmd};
   return HAL_I2C_Master_Transmit(&hi2c2, OLED_I2C_ADDR, data, 2, 100);
 }
 
 static const uint8_t *oled_get_glyph(char ch)
 {
+  /* 常用符号字模；没有定义的字符默认显示为空格。 */
   static const uint8_t space[5] = {0, 0, 0, 0, 0};
   static const uint8_t colon[5] = {0x00, 0x36, 0x36, 0x00, 0x00};
   static const uint8_t percent[5] = {0x62, 0x64, 0x08, 0x13, 0x23};
@@ -94,6 +99,7 @@ HAL_StatusTypeDef oled_init(void)
 {
   HAL_Delay(100);
 
+  /* SSD1306 初始化序列：寻址模式、扫描方向、对比度、电荷泵等。 */
   if (oled_write_command(0xAE) != HAL_OK) return HAL_ERROR;
   oled_write_command(0x20);
   oled_write_command(0x00);
@@ -130,6 +136,7 @@ HAL_StatusTypeDef oled_init(void)
 
 void oled_clear(void)
 {
+  /* 清空本地显存，真正显示到屏幕需要再调用 oled_update。 */
   memset(oled_buffer, 0, sizeof(oled_buffer));
   cursor_x = 0;
   cursor_y = 0;
@@ -140,6 +147,7 @@ void oled_update(void)
   uint8_t data[OLED_WIDTH + 1];
   data[0] = 0x40;
 
+  /* 逐页把本地显存刷新到 OLED。 */
   for (uint8_t page = 0; page < 8; page++)
   {
     oled_write_command(0xB0 + page);
@@ -152,6 +160,7 @@ void oled_update(void)
 
 void oled_set_cursor(uint8_t x, uint8_t y)
 {
+  /* y 是页坐标，1 页高度是 8 像素。 */
   cursor_x = x;
   cursor_y = y;
 }
@@ -160,6 +169,7 @@ void oled_write_char(char ch)
 {
   const uint8_t *glyph = oled_get_glyph(ch);
 
+  /* 超出屏幕边界时直接丢弃，避免写越界。 */
   if ((cursor_x + 6 > OLED_WIDTH) || (cursor_y >= 8))
   {
     return;
@@ -183,6 +193,7 @@ void oled_write_string(const char *str)
 
 void oled_draw_pixel(uint8_t x, uint8_t y, uint8_t color)
 {
+  /* 根据像素坐标找到所在页和页内 bit。 */
   if ((x >= OLED_WIDTH) || (y >= OLED_HEIGHT))
   {
     return;
@@ -200,6 +211,7 @@ void oled_draw_pixel(uint8_t x, uint8_t y, uint8_t color)
 
 void oled_draw_line(uint8_t x0, uint8_t y0, uint8_t x1, uint8_t y1, uint8_t color)
 {
+  /* Bresenham 直线算法，用整数计算连接波形点。 */
   int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
   int16_t sx = (x0 < x1) ? 1 : -1;
   int16_t dy = -((y1 > y0) ? (y1 - y0) : (y0 - y1));
@@ -232,6 +244,7 @@ void oled_show_values(uint8_t bpm, uint8_t spo2, uint8_t finger_on)
 {
   char line[22];
 
+  /* 简单数值页面，保留给不需要波形显示的场景。 */
   oled_clear();
   oled_set_cursor(0, 0);
   oled_write_string("MAX30102");
@@ -274,6 +287,7 @@ void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, uint8_t
   uint8_t prev_y = 44;
   uint8_t have_prev = 0;
 
+  /* 顶部显示数值，中间显示质量/报警，下方显示 PPG 波形。 */
   oled_clear();
 
   oled_set_cursor(0, 0);
@@ -305,6 +319,7 @@ void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, uint8_t
 
   for (uint8_t x = 0; x < OLED_WIDTH; x++)
   {
+    /* 分隔线，把文字区和波形区隔开。 */
     oled_draw_pixel(x, 23, 1);
   }
 
@@ -318,6 +333,7 @@ void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, uint8_t
 
   min_v = wave[0];
   max_v = wave[0];
+  /* 动态寻找波形最小值/最大值，让不同幅度都能铺满显示区域。 */
   for (uint8_t i = 1; i < len; i++)
   {
     if (wave[i] < min_v)
@@ -338,6 +354,7 @@ void oled_show_values_wave(uint8_t bpm, uint8_t spo2, uint8_t finger_on, uint8_t
 
   for (uint8_t i = 0; (i < len) && (i < OLED_WIDTH); i++)
   {
+    /* 把采样值按 min/max 映射到 OLED 下半屏的 y 坐标。 */
     uint8_t x = (uint8_t)(OLED_WIDTH - len + i);
     uint8_t y = (uint8_t)(62 - (((wave[i] - min_v) * 36) / range));
 
